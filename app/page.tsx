@@ -12,9 +12,36 @@ interface Totals {
   comidas: number;
 }
 
+interface LastMeal {
+  row: number;
+  fecha: string;
+  hora: string;
+  summary: string;
+}
+
+interface ConfirmData {
+  analysis: MealAnalysis; // comida corregida propuesta
+  originalText: string; // texto original del mensaje (por si dice "es nueva")
+  target: LastMeal; // comida anterior a corregir
+}
+
+type MealStatus = "saved" | "preview" | "corrected";
+
 type Msg =
   | { role: "user"; text?: string; image?: string }
-  | { role: "assistant"; analysis?: MealAnalysis; error?: string; loading?: boolean };
+  | {
+      role: "assistant";
+      analysis?: MealAnalysis;
+      error?: string;
+      loading?: boolean;
+      status?: MealStatus;
+      confirm?: ConfirmData;
+    };
+
+function buildSummary(a: MealAnalysis): string {
+  const items = a.alimentos.map((x) => `${x.nombre} (${x.cantidad})`).join(", ");
+  return `${a.resumen} | Alimentos: ${items} | Total ${a.total_calorias} kcal | Comida del plan: ${a.comida_plan}`;
+}
 
 // Meta diaria por defecto (editable luego con el plan nutricional)
 const META_KCAL = Number(process.env.NEXT_PUBLIC_META_KCAL) || 2000;
@@ -61,6 +88,7 @@ export default function Home() {
     mime: string;
     dataUrl: string;
   } | null>(null);
+  const [lastMeal, setLastMeal] = useState<LastMeal | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -102,6 +130,7 @@ export default function Home() {
     const img = pendingImage;
     setPendingImage(null);
     setPending(true);
+    const prev = lastMeal; // comida anterior (para detectar corrección)
 
     try {
       const res = await fetch("/api/meal", {
@@ -111,23 +140,136 @@ export default function Home() {
           text: text || undefined,
           imageBase64: img?.base64,
           imageMimeType: img?.mime,
+          previousMeal: prev?.summary,
         }),
       });
       const data = await res.json();
       setMessages((m) => {
         const copy = [...m];
-        copy[copy.length - 1] = res.ok
-          ? { role: "assistant", analysis: data.analysis }
-          : { role: "assistant", error: data.error || "Error" };
+        if (res.ok && data.needsConfirm && prev) {
+          copy[copy.length - 1] = {
+            role: "assistant",
+            confirm: {
+              analysis: data.analysis,
+              originalText: text,
+              target: prev,
+            },
+          };
+        } else if (res.ok) {
+          copy[copy.length - 1] = {
+            role: "assistant",
+            analysis: data.analysis,
+            status: "saved",
+          };
+        } else {
+          copy[copy.length - 1] = {
+            role: "assistant",
+            error: data.error || "Error",
+          };
+        }
         return copy;
       });
-      if (data.totals) setTotals(data.totals);
+      if (res.ok && !data.needsConfirm) {
+        if (data.totals) setTotals(data.totals);
+        setLastMeal({
+          row: data.row,
+          fecha: data.fecha,
+          hora: data.hora,
+          summary: buildSummary(data.analysis),
+        });
+      }
     } catch (e: any) {
       setMessages((m) => {
         const copy = [...m];
         copy[copy.length - 1] = {
           role: "assistant",
           error: "No pude conectar con el servidor.",
+        };
+        return copy;
+      });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  // Resuelve una confirmación de corrección.
+  // decision "update": corrige la fila anterior. "new": guarda como comida nueva.
+  async function resolveConfirm(
+    index: number,
+    c: ConfirmData,
+    decision: "update" | "new"
+  ) {
+    if (pending) return;
+    setPending(true);
+    setMessages((m) => {
+      const copy = [...m];
+      copy[index] = { role: "assistant", loading: true };
+      return copy;
+    });
+
+    try {
+      let data: any;
+      if (decision === "update") {
+        const res = await fetch("/api/meal/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            analysis: c.analysis,
+            decision: "update",
+            row: c.target.row,
+            fecha: c.target.fecha,
+            hora: c.target.hora,
+          }),
+        });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Error");
+        setMessages((m) => {
+          const copy = [...m];
+          copy[index] = {
+            role: "assistant",
+            analysis: c.analysis,
+            status: "corrected",
+          };
+          return copy;
+        });
+        setLastMeal({
+          row: c.target.row,
+          fecha: c.target.fecha,
+          hora: c.target.hora,
+          summary: buildSummary(c.analysis),
+        });
+      } else {
+        // "No, es comida nueva": reanaliza el texto original como comida fresca.
+        const res = await fetch("/api/meal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: c.originalText, forceNew: true }),
+        });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Error");
+        setMessages((m) => {
+          const copy = [...m];
+          copy[index] = {
+            role: "assistant",
+            analysis: data.analysis,
+            status: "saved",
+          };
+          return copy;
+        });
+        setLastMeal({
+          row: data.row,
+          fecha: data.fecha,
+          hora: data.hora,
+          summary: buildSummary(data.analysis),
+        });
+      }
+      if (data.totals) setTotals(data.totals);
+    } catch (e: any) {
+      setMessages((m) => {
+        const copy = [...m];
+        copy[index] = {
+          role: "assistant",
+          error: e?.message || "No pude aplicar la acción.",
         };
         return copy;
       });
@@ -208,7 +350,35 @@ export default function Home() {
                   </span>
                 )}
                 {m.error && <span className="text-red-400">⚠️ {m.error}</span>}
-                {m.analysis && <AnalysisCard a={m.analysis} />}
+                {m.analysis && <AnalysisCard a={m.analysis} status={m.status} />}
+                {m.confirm && (
+                  <div>
+                    <p className="text-xs text-amber-300 mb-2">
+                      ✏️ Parece una corrección de tu comida anterior. Así
+                      quedaría:
+                    </p>
+                    <AnalysisCard a={m.confirm.analysis} status="preview" />
+                    <p className="text-xs text-neutral-300 mt-2 mb-1.5">
+                      ¿Corrijo la comida anterior?
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => resolveConfirm(i, m.confirm!, "update")}
+                        disabled={pending}
+                        className="flex-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium disabled:opacity-40 active:scale-95"
+                      >
+                        ✓ Sí, corregir
+                      </button>
+                      <button
+                        onClick={() => resolveConfirm(i, m.confirm!, "new")}
+                        disabled={pending}
+                        className="flex-1 rounded-lg bg-neutral-700 px-3 py-1.5 text-xs font-medium disabled:opacity-40 active:scale-95"
+                      >
+                        Es comida nueva
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )
@@ -282,7 +452,13 @@ const ADH_STYLE: Record<string, { box: string; icon: string }> = {
   fuera: { box: "bg-red-500/15 text-red-300 border-red-500/30", icon: "✕" },
 };
 
-function AnalysisCard({ a }: { a: MealAnalysis }) {
+function AnalysisCard({
+  a,
+  status = "saved",
+}: {
+  a: MealAnalysis;
+  status?: MealStatus;
+}) {
   const adh = ADH_STYLE[a.adherencia_nivel] || ADH_STYLE.parcial;
   return (
     <div>
@@ -326,7 +502,16 @@ function AnalysisCard({ a }: { a: MealAnalysis }) {
       {a.nota && (
         <p className="mt-1 text-[11px] text-neutral-500 italic">{a.nota}</p>
       )}
-      <p className="mt-1 text-[10px] text-emerald-600">✓ Guardado en tu planilla</p>
+      {status === "saved" && (
+        <p className="mt-1 text-[10px] text-emerald-600">
+          ✓ Guardado en tu planilla
+        </p>
+      )}
+      {status === "corrected" && (
+        <p className="mt-1 text-[10px] text-emerald-500">
+          ✓ Corregido en tu planilla
+        </p>
+      )}
     </div>
   );
 }

@@ -89,11 +89,44 @@ export async function appendMeal(analysis: MealAnalysis) {
   const sheets = getSheets();
   const { fecha, hora } = nowParts();
 
+  const res = await sheets.spreadsheets.values.append({
+    spreadsheetId: sheetId(),
+    range: `${SHEET_NAME}!A1`,
+    // RAW = guardar tal cual (texto). Evita que Sheets convierta "21-08-2026"
+    // en un número de serie de fecha y rompa la comparación por día.
+    valueInputOption: "RAW",
+    insertDataOption: "INSERT_ROWS",
+    requestBody: { values: [buildRow(analysis, fecha, hora)] },
+  });
+
+  const row = parseRowNumber(res.data.updates?.updatedRange);
+  return { fecha, hora, row };
+}
+
+/** Sobrescribe una fila existente (para correcciones). Conserva fecha/hora originales. */
+export async function updateMeal(
+  analysis: MealAnalysis,
+  rowNumber: number,
+  fecha: string,
+  hora: string
+) {
+  await ensureSheet();
+  const sheets = getSheets();
+  await sheets.spreadsheets.values.update({
+    spreadsheetId: sheetId(),
+    range: `${SHEET_NAME}!A${rowNumber}:K${rowNumber}`,
+    valueInputOption: "RAW",
+    requestBody: { values: [buildRow(analysis, fecha, hora)] },
+  });
+  return { fecha, hora, row: rowNumber };
+}
+
+/** Construye la fila del Sheet a partir de un análisis. */
+function buildRow(analysis: MealAnalysis, fecha: string, hora: string) {
   const detalle = analysis.alimentos
     .map((a) => `${a.nombre} (${a.cantidad}) — ${a.calorias} kcal`)
     .join(" | ");
-
-  const row = [
+  return [
     fecha,
     hora,
     analysis.comida_plan,
@@ -106,18 +139,13 @@ export async function appendMeal(analysis: MealAnalysis) {
     analysis.adherencia,
     analysis.nota,
   ];
+}
 
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: sheetId(),
-    range: `${SHEET_NAME}!A1`,
-    // RAW = guardar tal cual (texto). Evita que Sheets convierta "21-08-2026"
-    // en un número de serie de fecha y rompa la comparación por día.
-    valueInputOption: "RAW",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values: [row] },
-  });
-
-  return { fecha, hora };
+/** Extrae el número de fila de un rango tipo "Registro!A5:K5". */
+function parseRowNumber(updatedRange?: string | null): number {
+  if (!updatedRange) return 0;
+  const m = updatedRange.match(/![A-Z]+(\d+):/);
+  return m ? Number(m[1]) : 0;
 }
 
 export interface DayTotals {
