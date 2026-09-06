@@ -10,6 +10,47 @@ interface Totals {
   carbos_g: number;
   grasa_g: number;
   comidas: number;
+  quemadas: number;
+  neto: number;
+  quemadas_registradas: boolean;
+}
+
+const REMINDER_HOUR = Number(process.env.NEXT_PUBLIC_REMINDER_HOUR) || 21;
+const VAPID_PUBLIC = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "";
+
+// Detecta si un mensaje es un registro de calorías quemadas.
+// `awaiting` = venimos del recordatorio, así un número suelto cuenta.
+function detectBurned(text: string, awaiting: boolean): number | null {
+  const numMatch = text.match(/(\d{2,5})/);
+  if (!numMatch) return null;
+  const n = Number(numMatch[1]);
+  if (/quem|gast|quemad/i.test(text)) return n;
+  if (awaiting && /^\s*[\d.,]{2,5}\s*(kcal|cal|calor[ií]as)?\s*$/i.test(text.trim()))
+    return n;
+  return null;
+}
+
+function currentChileHour(): number {
+  try {
+    return Number(
+      new Intl.DateTimeFormat("es-CL", {
+        timeZone: "America/Santiago",
+        hour: "numeric",
+        hourCycle: "h23",
+      }).format(new Date())
+    );
+  } catch {
+    return new Date().getHours();
+  }
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const arr = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+  return arr;
 }
 
 interface LastMeal {
@@ -36,6 +77,7 @@ type Msg =
       loading?: boolean;
       status?: MealStatus;
       confirm?: ConfirmData;
+      text?: string; // mensaje simple (confirmación de quemadas, recordatorio)
     };
 
 function buildSummary(a: MealAnalysis): string {
@@ -89,15 +131,132 @@ export default function Home() {
     dataUrl: string;
   } | null>(null);
   const [lastMeal, setLastMeal] = useState<LastMeal | null>(null);
+  const [awaitingBurned, setAwaitingBurned] = useState(false);
+  const [pushOn, setPushOn] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const remindedRef = useRef(false);
 
   useEffect(() => {
     fetch("/api/today")
       .then((r) => r.json())
-      .then((d) => d.totals && setTotals(d.totals))
+      .then((d) => {
+        if (!d.totals) return;
+        setTotals(d.totals);
+        maybeRemind(d.totals);
+      })
       .catch(() => {});
+    // Estado del permiso de notificaciones.
+    if (typeof Notification !== "undefined") {
+      setPushOn(Notification.permission === "granted");
+    }
   }, []);
+
+  // Muestra el recordatorio dentro de la app si corresponde (hora alcanzada
+  // o abrió desde la notificación) y aún no registró quemadas hoy.
+  function maybeRemind(t: Totals) {
+    if (remindedRef.current || t.quemadas_registradas) return;
+    const askedByPush =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("ask") === "burned";
+    if (askedByPush || currentChileHour() >= REMINDER_HOUR) {
+      remindedRef.current = true;
+      setAwaitingBurned(true);
+      setMessages((m) => [
+        ...m,
+        {
+          role: "assistant",
+          text: "🔥 ¿Cuánto quemaste hoy según tu reloj? Escríbeme el número (o toca el botón 🔥).",
+        },
+      ]);
+    }
+  }
+
+  async function activatePush() {
+    try {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        alert("Tu navegador no soporta notificaciones push.");
+        return;
+      }
+      const reg = await navigator.serviceWorker.register("/sw.js");
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        alert("No activaste el permiso de notificaciones.");
+        return;
+      }
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(
+          VAPID_PUBLIC
+        ) as unknown as BufferSource,
+      });
+      const res = await fetch("/api/push/subscribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: sub }),
+      });
+      if (!res.ok) throw new Error("No se pudo guardar la suscripción.");
+      setPushOn(true);
+      setMessages((m) => [
+        ...m,
+        {
+          role: "assistant",
+          text: `✅ Recordatorio activado. Te preguntaré a las ${REMINDER_HOUR}:00 si aún no registraste lo quemado.`,
+        },
+      ]);
+    } catch (e: any) {
+      alert("No pude activar las notificaciones: " + (e?.message || e));
+    }
+  }
+
+  // Registra calorías quemadas (desde chat o botón).
+  async function logBurned(calorias: number) {
+    setAwaitingBurned(false);
+    setMessages((m) => [...m, { role: "assistant", loading: true }]);
+    setPending(true);
+    try {
+      const res = await fetch("/api/burned", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ calorias }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error");
+      setTotals(data.totals);
+      setMessages((m) => {
+        const copy = [...m];
+        copy[copy.length - 1] = {
+          role: "assistant",
+          text: `🔥 Anotado: quemaste ${calorias} kcal hoy. Balance neto: ${data.totals.neto} kcal (comido ${data.totals.calorias} − quemado ${calorias}).`,
+        };
+        return copy;
+      });
+    } catch (e: any) {
+      setMessages((m) => {
+        const copy = [...m];
+        copy[copy.length - 1] = {
+          role: "assistant",
+          error: e?.message || "No pude registrar las quemadas.",
+        };
+        return copy;
+      });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function askBurnedButton() {
+    const val = window.prompt(
+      "¿Cuántas calorías quemaste hoy? (el número de tu reloj)"
+    );
+    if (val == null) return;
+    const n = Number(val.replace(",", ".").match(/\d+/)?.[0]);
+    if (!Number.isFinite(n) || n <= 0) {
+      alert("Escribe un número válido, ej. 520");
+      return;
+    }
+    logBurned(Math.round(n));
+  }
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -120,11 +279,19 @@ export default function Home() {
     const text = input.trim();
     if (!text && !pendingImage) return;
 
+    // ¿Es un registro de calorías quemadas? (texto tipo "quemé 520" o número tras el recordatorio)
+    const burned = !pendingImage ? detectBurned(text, awaitingBurned) : null;
     const userMsg: Msg = {
       role: "user",
       text: text || undefined,
       image: pendingImage?.dataUrl,
     };
+    if (burned !== null) {
+      setMessages((m) => [...m, userMsg]);
+      setInput("");
+      await logBurned(burned);
+      return;
+    }
     setMessages((m) => [...m, userMsg, { role: "assistant", loading: true }]);
     setInput("");
     const img = pendingImage;
@@ -278,17 +445,26 @@ export default function Home() {
     }
   }
 
-  const kcal = totals?.calorias || 0;
-  const pct = Math.min(100, Math.round((kcal / META_KCAL) * 100));
+  const consumidas = totals?.calorias || 0;
+  const quemadas = totals?.quemadas || 0;
+  const neto = totals?.neto ?? consumidas;
+  const pct = Math.min(100, Math.round((neto / META_KCAL) * 100));
 
   return (
     <div className="flex flex-col h-[100dvh] bg-neutral-950 text-neutral-100">
-      {/* Header con total del día */}
+      {/* Header con balance del día */}
       <header className="shrink-0 px-4 pt-4 pb-3 border-b border-neutral-800 bg-neutral-900/60 backdrop-blur">
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-lg font-semibold flex items-center gap-2">
               🥗 NutriChat
+              <button
+                onClick={activatePush}
+                title="Recordatorio diario de calorías quemadas"
+                className="text-sm active:scale-90"
+              >
+                {pushOn ? "🔔" : "🔕"}
+              </button>
             </h1>
             <p className="text-xs text-neutral-400">
               {totals?.fecha ? `Hoy · ${totals.fecha}` : "Cargando..."}
@@ -296,12 +472,15 @@ export default function Home() {
           </div>
           <div className="text-right">
             <div className="text-2xl font-bold tabular-nums text-emerald-400">
-              {kcal}
+              {neto}
               <span className="text-sm text-neutral-500 font-normal">
                 {" "}/ {META_KCAL} kcal
               </span>
             </div>
             <div className="text-[11px] text-neutral-400 tabular-nums">
+              🍽️ {consumidas} · 🔥 {quemadas} = neto {neto}
+            </div>
+            <div className="text-[11px] text-neutral-500 tabular-nums">
               P {totals?.proteina_g ?? 0}g · C {totals?.carbos_g ?? 0}g · G{" "}
               {totals?.grasa_g ?? 0}g · {totals?.comidas ?? 0} comidas
             </div>
@@ -350,6 +529,7 @@ export default function Home() {
                   </span>
                 )}
                 {m.error && <span className="text-red-400">⚠️ {m.error}</span>}
+                {m.text && <span className="whitespace-pre-wrap">{m.text}</span>}
                 {m.analysis && <AnalysisCard a={m.analysis} status={m.status} />}
                 {m.confirm && (
                   <div>
@@ -410,6 +590,15 @@ export default function Home() {
             aria-label="Adjuntar foto"
           >
             📷
+          </button>
+          <button
+            onClick={askBurnedButton}
+            disabled={pending}
+            className="shrink-0 h-10 w-10 rounded-full bg-neutral-800 text-lg grid place-items-center active:scale-95 disabled:opacity-40"
+            aria-label="Registrar calorías quemadas"
+            title="Registrar calorías quemadas"
+          >
+            🔥
           </button>
           <input
             ref={fileRef}

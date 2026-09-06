@@ -150,11 +150,14 @@ function parseRowNumber(updatedRange?: string | null): number {
 
 export interface DayTotals {
   fecha: string;
-  calorias: number;
+  calorias: number; // consumidas
   proteina_g: number;
   carbos_g: number;
   grasa_g: number;
   comidas: number;
+  quemadas: number; // calorías quemadas registradas hoy
+  neto: number; // consumidas - quemadas
+  quemadas_registradas: boolean; // si el usuario ya registró quemadas hoy
 }
 
 /** Suma todas las filas de hoy. */
@@ -167,6 +170,9 @@ export async function getTodayTotals(): Promise<DayTotals> {
     carbos_g: 0,
     grasa_g: 0,
     comidas: 0,
+    quemadas: 0,
+    neto: 0,
+    quemadas_registradas: false,
   };
 
   try {
@@ -190,8 +196,144 @@ export async function getTodayTotals(): Promise<DayTotals> {
     console.error("getTodayTotals error:", e);
   }
 
+  // Calorías quemadas registradas hoy (si hay).
+  const burned = await getBurned(fecha);
+  totals.quemadas = burned.calorias;
+  totals.quemadas_registradas = burned.registrada;
+
   totals.proteina_g = Math.round(totals.proteina_g * 10) / 10;
   totals.carbos_g = Math.round(totals.carbos_g * 10) / 10;
   totals.grasa_g = Math.round(totals.grasa_g * 10) / 10;
+  totals.neto = totals.calorias - totals.quemadas;
   return totals;
+}
+
+// ===================== CALORÍAS QUEMADAS =====================
+const BURNED_TAB = "Quemadas";
+const BURNED_HEADER = ["Fecha", "Calorías quemadas", "Hora registro"];
+
+async function ensureTab(title: string, header: string[]) {
+  const sheets = getSheets();
+  const spreadsheetId = sheetId();
+  const meta = await sheets.spreadsheets.get({ spreadsheetId });
+  const exists = meta.data.sheets?.some((s) => s.properties?.title === title);
+  if (!exists) {
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: { requests: [{ addSheet: { properties: { title } } }] },
+    });
+  }
+  await sheets.spreadsheets.values.update({
+    spreadsheetId,
+    range: `${title}!A1`,
+    valueInputOption: "RAW",
+    requestBody: { values: [header] },
+  });
+}
+
+/** Registra (upsert) las calorías quemadas de hoy. */
+export async function setBurned(calorias: number): Promise<DayTotals> {
+  await ensureTab(BURNED_TAB, BURNED_HEADER);
+  const sheets = getSheets();
+  const { fecha, hora } = nowParts();
+
+  // Buscar si ya hay una fila para hoy.
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: sheetId(),
+    range: `${BURNED_TAB}!A2:C`,
+  });
+  const rows = res.data.values || [];
+  const idx = rows.findIndex((r) => r[0] === fecha); // 0-based dentro de datos
+  const value = [fecha, Math.round(calorias), hora];
+
+  if (idx >= 0) {
+    const rowNum = idx + 2; // +1 header, +1 base-1
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: sheetId(),
+      range: `${BURNED_TAB}!A${rowNum}:C${rowNum}`,
+      valueInputOption: "RAW",
+      requestBody: { values: [value] },
+    });
+  } else {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: sheetId(),
+      range: `${BURNED_TAB}!A1`,
+      valueInputOption: "RAW",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [value] },
+    });
+  }
+
+  return getTodayTotals();
+}
+
+/** Lee las calorías quemadas de una fecha. */
+export async function getBurned(
+  fecha: string
+): Promise<{ calorias: number; registrada: boolean }> {
+  try {
+    await ensureTab(BURNED_TAB, BURNED_HEADER);
+    const sheets = getSheets();
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sheetId(),
+      range: `${BURNED_TAB}!A2:C`,
+    });
+    const rows = res.data.values || [];
+    const row = rows.find((r) => r[0] === fecha);
+    if (row) return { calorias: Number(row[1]) || 0, registrada: true };
+  } catch (e) {
+    console.error("getBurned error:", e);
+  }
+  return { calorias: 0, registrada: false };
+}
+
+// ===================== CONFIG (clave/valor) =====================
+const CONFIG_TAB = "Config";
+const CONFIG_HEADER = ["Clave", "Valor"];
+
+/** Guarda un valor de configuración (upsert). Usado para la suscripción push. */
+export async function setConfig(key: string, value: string) {
+  await ensureTab(CONFIG_TAB, CONFIG_HEADER);
+  const sheets = getSheets();
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: sheetId(),
+    range: `${CONFIG_TAB}!A2:B`,
+  });
+  const rows = res.data.values || [];
+  const idx = rows.findIndex((r) => r[0] === key);
+  if (idx >= 0) {
+    const rowNum = idx + 2;
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: sheetId(),
+      range: `${CONFIG_TAB}!A${rowNum}:B${rowNum}`,
+      valueInputOption: "RAW",
+      requestBody: { values: [[key, value]] },
+    });
+  } else {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: sheetId(),
+      range: `${CONFIG_TAB}!A1`,
+      valueInputOption: "RAW",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [[key, value]] },
+    });
+  }
+}
+
+/** Lee un valor de configuración. */
+export async function getConfig(key: string): Promise<string | null> {
+  try {
+    await ensureTab(CONFIG_TAB, CONFIG_HEADER);
+    const sheets = getSheets();
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sheetId(),
+      range: `${CONFIG_TAB}!A2:B`,
+    });
+    const rows = res.data.values || [];
+    const row = rows.find((r) => r[0] === key);
+    return row ? String(row[1] ?? "") : null;
+  } catch (e) {
+    console.error("getConfig error:", e);
+    return null;
+  }
 }
